@@ -102,6 +102,12 @@ for s in "${stations[@]}"; do
     else
         echo "  ERROR    cron/$s.cron's RADIO_BIN= line doesn't point at $ROOT/bin"; ok=no
     fi
+    if [[ -f "$(setting "$s" HEALTHCHECK_URL_FILE)" ]]; then
+        echo "  ok       alerts go to the ping URL in $(setting "$s" HEALTHCHECK_URL_FILE)"
+        grep -q 'radio-status --check --ping' "$cron" || echo "  WARNING  cron/$s.cron doesn't run radio-status --check --ping, so no alerts are sent"
+    else
+        echo "  note     alerts are off (see Alerts in README.md)"
+    fi
     write_unit "$s" || { ok=no; continue; }
     steps+=("sudo install -m 644 -o root -g root $cron /etc/cron.d/radio-$s")
     steps+=("systemctl --user daemon-reload && systemctl --user enable radio-record-$s && systemctl --user restart radio-record-$s")

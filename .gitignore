@@ -1,4 +1,7 @@
 stations/*.local.conf
 *.token
+*.ping
 *.log
 __pycache__/
+
+PLAN.md # it's really not that great

@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
-# Health report for one station. --check prints only problems and exits 1 if any.
+# Health report for one station. --check prints only problems and exits 1 if any;
+# --ping also reports the result to Healthchecks.io, which sends the emails.
 # shellcheck source=../lib/common.sh
 . "$(dirname "$(readlink -f "$0")")/../lib/common.sh"
 
 usage() {
     cat <<EOF
-Usage: radio-status [--station NAME] [--check]
+Usage: radio-status [--station NAME] [--check [--ping]]
 
 Without options: a full report. With --check: prints (and logs) problems only,
-exit code 1 if there are any. Email alerts are on the backlog.
+exit code 1 if there are any. --ping also sends the result to the Healthchecks.io
+URL in HEALTHCHECK_URL_FILE, if there is one (--dry-run shows what it would send).
 
 $COMMON_USAGE
 EOF
@@ -17,12 +19,15 @@ EOF
 parse_common_args "$@"
 load_config
 check=no
+ping=no
 for a in "${ARGS[@]}"; do
     case "$a" in
         --check) check=yes ;;
+        --ping) ping=yes ;;
         *) die "unknown option: $a" ;;
     esac
 done
+[[ $ping == no || $check == yes ]] || die "--ping only works with --check"
 
 problems=()
 problem() { problems+=("$*"); }
@@ -56,7 +61,9 @@ if [[ $rec == yes && $np == no ]]; then problem "song logger is not running"; fi
 total=0
 for f in "${all[@]}"; do total=$((total + $(stat -c %s "$f"))); done
 read -r disk_pct disk_avail < <(df --output=pcent,avail -B1 "$OUT_DIR" | tail -1 | tr -d '%')
-if (( disk_pct > 98 )); then problem "disk is ${disk_pct}% full ($(human_size "$disk_avail") free)"; fi
+if (( disk_avail < DISK_MIN_FREE_GB * 1024 * 1024 * 1024 )); then
+    problem "disk is almost full: $(human_size "$disk_avail") free (limit ${DISK_MIN_FREE_GB} GB)"
+fi
 
 # Untagged recordings older than 6 hours
 untagged=()
@@ -107,6 +114,13 @@ fi
 
 if [[ $check == yes ]]; then
     for p in "${problems[@]}"; do log "PROBLEM: $p"; echo "$STATION: $p"; done
+    if [[ $ping == yes ]]; then
+        if ((${#problems[@]})); then
+            ping_healthcheck fail "$(printf "$STATION: %s\n" "${problems[@]}")"
+        else
+            ping_healthcheck ok "$STATION: no problems"
+        fi
+    fi
     ((${#problems[@]} == 0))
     exit
 fi

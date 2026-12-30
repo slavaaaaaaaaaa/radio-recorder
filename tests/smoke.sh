@@ -201,6 +201,39 @@ check "redirect not followed" '[[ -z "$(ls "$W/rec_redir" | grep mp3)" ]]'
 check "untrusted certificate refused, nothing recorded" \
     '[[ -z "$(ls "$W/rec_bad" | grep mp3)" ]] && grep -q "ffmpeg stopped with code" "$HOME/.local/state/radio-recorder/rec_bad/recorder.log"'
 
+echo "== alert pings"
+rm -f "$W/hc.port" "$W/pings"
+python3 -I "$ROOT/tests/fake_healthcheck.py" "$W" 2>/dev/null &
+hc_pid=$!
+for _ in $(seq 50); do [[ -s "$W/hc.port" ]] && break; sleep 0.1; done
+hc="https://localhost:$(<"$W/hc.port")"
+# A station of its own with one fresh recording and no cutover, so it has no problems.
+mkdir -p "$W/hc_out"
+hc_st=$(variant hc "OUT_DIR=$W/hc_out
+DISK_MIN_FREE_GB=0
+HEALTHCHECK_URL_FILE=$W/hc.ping")
+ping_run() { CURL_CA_BUNDLE="$W/cert.pem" "$ROOT/bin/radio-status" --station "$hc_st" --check --ping "$@" 2>&1 || true; }
+hc_log="$HOME/.local/state/radio-recorder/hc/recorder.log"
+ping_run >/dev/null
+check "no URL file, no ping" '[[ ! -e "$W/pings" ]]'
+(umask 077; echo "$hc/secret-id" >"$W/hc.ping")
+check "dry run shows the ping but doesn't send it" '[[ $(ping_run --dry-run) == *"would send alert ping"* && ! -e "$W/pings" ]]'
+ping_run >/dev/null
+check "problem sent to /fail with its text, URL not on a command line" 'grep -q "^/secret-id/fail leaked=False .*hc: no recordings in" "$W/pings"'
+touch "$W/hc_out/$(msk "$now").mp3"; ping_run >/dev/null
+check "recovery sent to the plain URL" 'tail -n 1 "$W/pings" | grep -q "^/secret-id leaked=False .*no problems"'
+n=$(wc -l <"$W/pings")
+chmod 644 "$W/hc.ping"; ping_run >/dev/null; chmod 600 "$W/hc.ping"
+check "URL file open to others refused" '[[ $(wc -l <"$W/pings") == "$n" ]] && grep -q "closed to other users" "$hc_log"'
+echo "http://localhost/secret-id" >"$W/hc.ping"; ping_run >/dev/null
+check "plain http ping URL refused" 'grep -q "hold an https:// ping URL" "$hc_log"'
+echo "$hc/wrong-id" >"$W/hc.ping"; ping_run >/dev/null
+check "unknown ping URL noticed" 'grep -q "not accepted: OK (not found)" "$hc_log"'
+kill "$hc_pid"; wait "$hc_pid" 2>/dev/null || true
+echo "$hc/secret-id" >"$W/hc.ping"; ping_run >/dev/null
+check "unreachable server logged, URL kept out of the log" 'grep -q "could not be sent" "$hc_log" && ! grep -q secret-id "$hc_log"'
+check "low disk space is a problem" '[[ $(errors_for "$(variant disk DISK_MIN_FREE_GB=x)") == *DISK_MIN_FREE_GB* && $("$ROOT/bin/radio-status" --station "$(variant disk DISK_MIN_FREE_GB=99999999)" --check || true) == *"almost full"* ]]'
+
 echo "== hostile input"
 echo untouched >"$W/victim"; mkdir -p "$W/links"
 ln -s "$W/victim" "$W/links/tracks.tsv"

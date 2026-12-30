@@ -74,6 +74,7 @@ load_config() {
     NAMING_TZ="${NAMING_TZ:-$(system_tz)}"
     STATE_DIR="${STATE_DIR:-$HOME/.local/state/radio-recorder/$STATION}"
     TRACKS_LOG="${TRACKS_LOG:-$OUT_DIR/tracks.tsv}"
+    HEALTHCHECK_URL_FILE="${HEALTHCHECK_URL_FILE:-$HOME/.config/radio-recorder/$STATION.ping}"
     if [[ -z "$TLS_CA_FILE" ]]; then
         for f in /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/certs/ca-certificates.crt; do
             if [[ -r "$f" ]]; then TLS_CA_FILE="$f"; break; fi
@@ -100,7 +101,8 @@ load_config() {
     done
     [[ -n "$OUT_DIR" ]] || die "config: OUT_DIR is not set (put it in $STATION_CONF)"
     for v in CHUNK_SECONDS STREAM_KBPS RETRY_DELAY_SECONDS RETENTION_MAX_GB \
-             RETENTION_MAX_FILES MIN_FILE_PERCENT LOG_MAX_MB STATUS_STALE_HOURS; do
+             RETENTION_MAX_FILES MIN_FILE_PERCENT LOG_MAX_MB STATUS_STALE_HOURS \
+             DISK_MIN_FREE_GB; do
         [[ "${!v}" =~ ^[0-9]+$ ]] || die "config: $v must be a whole number (got '${!v}')"
     done
     [[ "$TRACKS_OFFSET_SECONDS" =~ ^-?[0-9]+$ ]] || die "config: TRACKS_OFFSET_SECONDS must be a whole number"
@@ -276,6 +278,37 @@ plex_refresh() {
         log "asked Plex to rescan $OUT_DIR"
     else
         log "WARNING: Plex refresh failed"
+    fi
+}
+
+# ping_healthcheck ok|fail MESSAGE: report to Healthchecks.io, which emails when a
+# station fails, recovers or goes silent. Does nothing if no ping URL is set up.
+ping_healthcheck() {
+    local result="$1" message="${2:0:2000}" url reply f="$HEALTHCHECK_URL_FILE"
+    [[ -e "$f" ]] || return 0
+    if [[ ! -r "$f" || ! -O "$f" ]] || (( (8#$(stat -L -c %a "$f") & 8#077) != 0 )); then
+        log "WARNING: alert ping skipped: $f must be yours and closed to other users; run: chmod 600 $f"
+        return 0
+    fi
+    url=$(<"$f")
+    url="${url//[[:space:]]/}"
+    # The strict pattern also keeps the URL from breaking out of the curl config line.
+    if [[ ! "$url" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9_-]+)+$ ]]; then
+        log "WARNING: alert ping skipped: $f doesn't hold an https:// ping URL"
+        return 0
+    fi
+    if [[ $result == fail ]]; then url+="/fail"; fi
+    if [[ $DRY_RUN == yes ]]; then
+        log "would send alert ping '$result': $message"
+        return 0
+    fi
+    # The URL works like a password, so it goes in through stdin, as the Plex token does.
+    # An unknown URL still gets a 200, with "OK (not found)" as the reply.
+    if ! reply=$(curl -q -fsS --proto =https --max-time 15 --retry 3 --retry-connrefused --retry-max-time 60 \
+        --data-raw "$message" -K - <<<"url = \"$url\"" 2>/dev/null); then
+        log "WARNING: alert ping '$result' could not be sent"
+    elif [[ "$reply" != OK ]]; then
+        log "WARNING: alert ping '$result' was not accepted: $(tr -cd '[:print:]' <<<"${reply:0:100}")"
     fi
 }
 

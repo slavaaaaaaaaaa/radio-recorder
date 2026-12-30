@@ -13,4 +13,4 @@ RADIO_BIN=/home/slava/nashe/nashe-recorder/bin
 
 20 */2 * * *  slava $RADIO_BIN/radio-tag
 40 4 * * *    slava $RADIO_BIN/radio-prune
-50 * * * *    slava $RADIO_BIN/radio-status --check >/dev/null
+50 * * * *    slava $RADIO_BIN/radio-status --check --ping >/dev/null

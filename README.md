@@ -15,7 +15,7 @@ Ours is NASHE Radio: `stations/nashe.conf`, `cron/nashe.cron`.
 | all the time, slot after slot (systemd) | `bin/radio-record` | ffmpeg records `STREAM_URL` until the slot ends; `lib/nowplaying.py` logs each song change to `tracks.tsv`. If the stream drops, it retries (and tries `FALLBACK_URLS`) until the slot ends. |
 | :20 every 2 h | `bin/radio-tag` | For each finished recording: deletes partial ones, writes ID3 tags (artist, monthly album, title), the song list as the comment, one chapter per song, and a timed `.lrc` lyrics file. Deletes `.cue` files. |
 | 04:40 daily | `bin/radio-prune` | Deletes the oldest recordings until under `RETENTION_MAX_FILES` and `RETENTION_MAX_GB`. |
-| :50 hourly | `bin/radio-status --check` | Logs problems: no new recording, logger not running, no songs logged, disk full, untagged files, missing slots. |
+| :50 hourly | `bin/radio-status --check --ping` | Logs problems and reports them for email alerts (see Alerts): no new recording, logger not running, no songs logged, disk almost full, untagged files, missing slots. |
 
 Files in the station's `OUT_DIR` (flat):
 
@@ -121,6 +121,22 @@ PLEX_SECTION_ID=5
 EOF
 ```
 
+## Alerts
+
+[Healthchecks.io](https://healthchecks.io) can email you when recording breaks,
+when it recovers, and when this machine goes silent. `radio-status --check --ping`
+pings it every hour: the check's URL if all is well, or the URL plus `/fail` with
+the list of problems. To set it up, create a check with a period of 1 hour and a
+grace time of 30 minutes, then save its ping URL:
+
+```bash
+(umask 077; read -rsp 'Ping URL: ' u && echo && printf '%s\n' "$u" > ~/.config/radio-recorder/nashe.ping)
+bin/radio-status --check --ping --dry-run   # shows what it would send
+```
+
+Use one check and one `NAME.ping` file per station. Delete the file to turn
+alerts off. Healthchecks.io sees the problem text, which can include folder paths.
+
 ## Everyday commands
 
 ```bash
@@ -151,7 +167,6 @@ and `radio-backfill --from-tz TZ` renames and tags the ones from before).
 
 ## Backlog
 
-- Email alerts from `radio-status --check` (needs msmtp and an SMTP account).
 - Splitting recordings into per-song files from `tracks.tsv`.
 
 ## License
