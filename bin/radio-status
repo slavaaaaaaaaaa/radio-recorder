@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# Health report for one station. --check prints only problems and exits 1 if any.
+# shellcheck source=../lib/common.sh
+. "$(dirname "$(readlink -f "$0")")/../lib/common.sh"
+
+usage() {
+    cat <<EOF
+Usage: radio-status [--station NAME] [--check]
+
+Without options: a full report. With --check: prints (and logs) problems only,
+exit code 1 if there are any. Email alerts are on the backlog.
+
+$COMMON_USAGE
+EOF
+}
+
+parse_common_args "$@"
+load_config
+check=no
+for a in "${ARGS[@]}"; do
+    case "$a" in
+        --check) check=yes ;;
+        *) die "unknown option: $a" ;;
+    esac
+done
+
+problems=()
+problem() { problems+=("$*"); }
+
+now=$(date +%s)
+mapfile -t all < <(list_recordings)
+mapfile -t finished < <(list_finished)
+cutover=$(cutover_epoch || true)
+
+# Newest recording
+newest_age=""
+if ((${#all[@]})); then
+    newest="${all[-1]}"
+    newest_age=$(( (now - $(stat -c %Y "$newest")) ))
+    if (( newest_age > STATUS_STALE_HOURS * 3600 )); then
+        problem "no recording written for $((newest_age / 3600))h (limit ${STATUS_STALE_HOURS}h)"
+    fi
+else
+    problem "no recordings in $OUT_DIR"
+fi
+
+# Running processes
+rec=no; recording_active && rec=yes
+np=no; logger_active && np=yes
+if [[ -n "$cutover" && $rec == no ]] && (( now - cutover > 600 )); then
+    problem "radio-record is not running"
+fi
+if [[ $rec == yes && $np == no ]]; then problem "song logger is not running"; fi
+
+# Size and count
+total=0
+for f in "${all[@]}"; do total=$((total + $(stat -c %s "$f"))); done
+read -r disk_pct disk_avail < <(df --output=pcent,avail -B1 "$OUT_DIR" | tail -1 | tr -d '%')
+if (( disk_pct > 98 )); then problem "disk is ${disk_pct}% full ($(human_size "$disk_avail") free)"; fi
+
+# Untagged recordings older than 6 hours
+untagged=()
+if [[ -n "$cutover" ]] && ((${#finished[@]})); then
+    mapfile -t untagged < <(python3 -I "$RADIO_LIB/tagger.py" untagged --cutover "$cutover" "${finished[@]}")
+    old_untagged=0
+    for f in "${untagged[@]}"; do
+        if (( now - $(stat -c %Y "$f") > 6 * 3600 )); then old_untagged=$((old_untagged + 1)); fi
+    done
+    if (( old_untagged > 0 )); then problem "$old_untagged recordings untagged for over 6h"; fi
+fi
+
+# Songs logged in the last finished slot
+last_songs="-"
+if [[ -n "$cutover" ]] && ((${#finished[@]})); then
+    lf="${finished[-1]}"
+    ls_start=$(start_epoch "$lf")
+    if (( ls_start >= cutover - 120 )); then
+        last_songs=0
+        if [[ -f "$TRACKS_LOG" ]]; then
+            last_songs=$(awk -F'\t' -v a="$ls_start" -v b="$((ls_start + CHUNK_SECONDS))" \
+                '$1 ~ /^[0-9]+$/ && $1 >= a && $1 < b' "$TRACKS_LOG" | wc -l)
+        fi
+        if (( last_songs == 0 )); then problem "no songs logged during $(basename "$lf")"; fi
+    fi
+fi
+
+# Missing slots in the last 7 days (only since the cutover). Slots are aligned
+# to midnight in NAMING_TZ, so shift epochs by its UTC offset.
+z=$(TZ="$NAMING_TZ" date +%z)
+off=$(( 10#${z:1:2} * 3600 + 10#${z:3:2} * 60 ))
+if [[ ${z:0:1} == - ]]; then off=$(( -off )); fi
+declare -A have=()
+for f in "${all[@]}"; do
+    t=$(start_epoch "$f") || continue
+    have[$(( (t + off + 60) / CHUNK_SECONDS ))]=1
+done
+missing=()
+if [[ -n "$cutover" ]]; then
+    since=$(( cutover > now - 7 * 86400 ? cutover : now - 7 * 86400 ))
+    for (( s = (since + off) / CHUNK_SECONDS + 1; s < (now + off) / CHUNK_SECONDS; s++ )); do
+        if [[ -z "${have[$s]:-}" ]]; then
+            missing+=("$(TZ="$NAMING_TZ" date -d "@$(( s * CHUNK_SECONDS - off ))" '+%m-%d_%H:%M')")
+        fi
+    done
+    if ((${#missing[@]})); then problem "${#missing[@]} missing slots in the last 7 days: ${missing[*]:0:6}"; fi
+fi
+
+if [[ $check == yes ]]; then
+    for p in "${problems[@]}"; do log "PROBLEM: $p"; echo "$STATION: $p"; done
+    ((${#problems[@]} == 0))
+    exit
+fi
+
+limit_gb="off"; (( RETENTION_MAX_GB > 0 )) && limit_gb="${RETENTION_MAX_GB} GB"
+limit_n="off"; (( RETENTION_MAX_FILES > 0 )) && limit_n="$RETENTION_MAX_FILES"
+cat <<EOF
+$STATION_NAME recorder status ($(TZ="$NAMING_TZ" date '+%F %T %Z'))
+
+Station:         $STATION ($STATION_CONF)
+Stream:          $STREAM_URL${FALLBACK_URLS:+ (fallbacks: $FALLBACK_URLS)}
+Folder:          $OUT_DIR
+Recordings:      ${#all[@]} (limit $limit_n), $(human_size "$total") (limit $limit_gb)
+Newest:          $( ((${#all[@]})) && echo "$(basename "${all[-1]}"), written $((newest_age / 60)) min ago" || echo none)
+Recording now:   $rec   (song logger: $np)
+Disk:            ${disk_pct}% used, $(human_size "$disk_avail") free
+Cutover:         $( [[ -n "$cutover" ]] && TZ="$NAMING_TZ" date -d "@$cutover" '+%F %T %Z' || echo "not yet (radio-record hasn't run)")
+Untagged:        ${#untagged[@]}
+Songs last slot: $last_songs
+Missing slots:   ${#missing[@]} in the last 7 days
+Problems:        ${#problems[@]}
+EOF
+for p in "${problems[@]}"; do echo "  - $p"; done
+echo
+echo "Last log lines ($LOG_FILE):"
+tail -n 10 "$LOG_FILE" 2>/dev/null | sed 's/^/  /' || echo "  (no log yet)"

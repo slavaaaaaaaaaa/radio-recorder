@@ -1,0 +1,17 @@
+# radio-recorder: cron lines for the "nashe" station (stations/nashe.conf).
+# Installed as /etc/cron.d/radio-nashe (a copy: re-install after editing).
+# For another station, copy this file to cron/NAME.cron and change RADIO_STATION
+# and CRON_TZ. CRON_TZ must equal the station's NAMING_TZ, and the record line
+# must match its CHUNK_SECONDS (every 2 h here). install.sh checks both.
+SHELL=/bin/bash
+PATH=/usr/local/bin:/usr/bin:/bin
+CRON_TZ=Europe/Moscow
+LANG=C.UTF-8
+MAILTO=""
+RADIO_STATION=nashe
+RADIO_BIN=/home/slava/nashe/nashe-recorder/bin
+
+0 */2 * * *   slava $RADIO_BIN/radio-record
+20 */2 * * *  slava $RADIO_BIN/radio-tag
+40 4 * * *    slava $RADIO_BIN/radio-prune
+50 * * * *    slava $RADIO_BIN/radio-status --check >/dev/null

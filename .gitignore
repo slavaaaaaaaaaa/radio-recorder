@@ -1,0 +1,4 @@
+stations/*.local.conf
+*.token
+*.log
+__pycache__/

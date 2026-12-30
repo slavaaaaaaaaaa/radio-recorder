@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Record the current slot of a station's stream, with a song log alongside it.
+# shellcheck source=../lib/common.sh
+. "$(dirname "$(readlink -f "$0")")/../lib/common.sh"
+
+usage() {
+    cat <<EOF
+Usage: radio-record [--station NAME] [--dry-run]
+
+Records the station's STREAM_URL from now until the end of the current
+CHUNK_SECONDS slot (slots are aligned to midnight in NAMING_TZ), trying
+FALLBACK_URLS if it drops. Run from cron at the start of each slot.
+
+$COMMON_USAGE
+EOF
+}
+
+parse_common_args "$@"
+load_config
+((${#ARGS[@]} == 0)) || die "unknown option: ${ARGS[0]}"
+lock record 90
+
+now=$(date +%s)
+midnight=$(TZ="$NAMING_TZ" date -d "$(TZ="$NAMING_TZ" date +%F) 00:00:00" +%s)
+sod=$((now - midnight))
+slot_end=$((midnight + ((sod + 60) / CHUNK_SECONDS + 1) * CHUNK_SECONDS))
+read -r -a urls <<<"$STREAM_URL $FALLBACK_URLS"
+
+# The first run marks the switch to this setup; radio-tag and radio-backfill use it.
+if [[ ! -f "$STATE_DIR/cutover" && $DRY_RUN != yes ]]; then
+    echo "$now" >"$STATE_DIR/cutover"
+    log "first run: cutover time recorded"
+fi
+
+log "slot until $(TZ="$NAMING_TZ" date -d "@$slot_end" '+%F %T %Z') ($((slot_end - now))s)"
+
+np_args=(--end "$slot_end" --log "$TRACKS_LOG" --tz "$NAMING_TZ"
+         --user-agent "$USER_AGENT" --retry-delay "$RETRY_DELAY_SECONDS" --kbps "$STREAM_KBPS")
+for u in "${urls[@]}"; do np_args+=(--url "$u"); done
+
+if [[ $DRY_RUN == yes ]]; then
+    log "would start song logger: nowplaying.py ${np_args[*]}"
+    log "would run: streamripper ${urls[0]} -a %d -A -l $((slot_end - now - 2)) -d $OUT_DIR"
+    exit 0
+fi
+
+python3 -I "$RADIO_LIB/nowplaying.py" "${np_args[@]}" 2>>"$LOG_FILE" &
+np_pid=$!
+echo "$np_pid" >"$STATE_DIR/nowplaying.pid"
+trap 'kill "$np_pid" 2>/dev/null || true; rm -f "$STATE_DIR/nowplaying.pid"' EXIT
+
+i=0
+tries=0
+while (( $(date +%s) < slot_end - 30 )); do
+    remaining=$((slot_end - $(date +%s) - 2))
+    url="${urls[i % ${#urls[@]}]}"
+    log "recording $url for ${remaining}s"
+    rc=0
+    LANG=C.UTF-8 TZ="$NAMING_TZ" streamripper "$url" -a %d -A -l "$remaining" \
+        -d "$OUT_DIR" -u "$USER_AGENT" \
+        --codeset-metadata=UTF-8 --codeset-id3=UTF-8 >/dev/null 2>&1 || rc=$?
+    log "streamripper exited with code $rc"
+    [[ $RETRY_UNTIL_CHUNK_END == yes ]] || break
+    if (( $(date +%s) < slot_end - 30 )); then
+        tries=$((tries + 1))
+        i=$((i + 1))
+        log "WARNING: stream stopped early (retry $tries); trying again in ${RETRY_DELAY_SECONDS}s"
+        sleep "$RETRY_DELAY_SECONDS"
+    fi
+done
+
+# Let the logger catch the last song change, then stop it.
+timeout_at=$((slot_end + 5))
+while kill -0 "$np_pid" 2>/dev/null && (( $(date +%s) < timeout_at )); do sleep 1; done
+
+songs=0
+if [[ -f "$TRACKS_LOG" ]]; then songs=$(awk -F'\t' -v a="$now" -v b="$slot_end" \
+    '$1 ~ /^[0-9]+$/ && $1 >= a && $1 < b' "$TRACKS_LOG" | wc -l); fi
+log "slot done: $tries retries, $songs song changes logged"

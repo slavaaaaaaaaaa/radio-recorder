@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Tag a station's finished recordings: ID3 tags, song comment, chapters, lyrics.
+# Deletes .cue files and partial recordings.
+# shellcheck source=../lib/common.sh
+. "$(dirname "$(readlink -f "$0")")/../lib/common.sh"
+
+usage() {
+    cat <<EOF
+Usage: radio-tag [--station NAME] [--dry-run] [--force]
+
+Tags every finished recording made since the cutover that isn't tagged yet.
+--force re-tags recordings that are already tagged (e.g. after changing
+TAG_* settings or TRACKS_OFFSET_SECONDS).
+
+$COMMON_USAGE
+EOF
+}
+
+parse_common_args "$@"
+load_config
+force=()
+for a in "${ARGS[@]}"; do
+    case "$a" in
+        --force) force=(--force) ;;
+        *) die "unknown option: $a" ;;
+    esac
+done
+lock tag 600
+
+cutover=$(cutover_epoch || true)
+if [[ -z "$cutover" ]]; then
+    log "no cutover yet (radio-record hasn't run); nothing to tag"
+    exit 0
+fi
+
+mapfile -t files < <(list_finished)
+out=""
+if ((${#files[@]})); then
+    out=$(python3 -I "$RADIO_LIB/tagger.py" tag "${force[@]}" --cutover "$cutover" "${files[@]}" 2>&1) || true
+    if [[ -n "$out" ]]; then
+        while IFS= read -r line; do log "$line"; done <<<"$out"
+    fi
+fi
+
+# .cue and .lrc files whose recording is gone
+for side in "$OUT_DIR"/*.cue "$OUT_DIR"/*.lrc; do
+    [[ -e "$side" ]] || continue
+    [[ -e "${side%.*}.mp3" ]] && continue
+    if [[ $DRY_RUN == yes ]]; then
+        log "would delete orphan $(basename "$side")"
+    else
+        rm -f "$side"
+        log "deleted orphan $(basename "$side")"
+    fi
+done
+
+if grep -qE '(tagged|deleted) ' <<<"$out"; then plex_refresh; fi
+exit 0

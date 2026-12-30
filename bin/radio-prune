@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Keep a station's recordings folder under RETENTION_MAX_GB and RETENTION_MAX_FILES.
+# shellcheck source=../lib/common.sh
+. "$(dirname "$(readlink -f "$0")")/../lib/common.sh"
+
+usage() {
+    cat <<EOF
+Usage: radio-prune [--station NAME] [--dry-run]
+
+Deletes the oldest finished recordings (and their .lrc/.cue files) until the
+folder is within RETENTION_MAX_FILES and RETENTION_MAX_GB. 0 turns a limit off.
+The recording in progress is never deleted. tracks.tsv is never pruned.
+
+$COMMON_USAGE
+EOF
+}
+
+parse_common_args "$@"
+load_config
+((${#ARGS[@]} == 0)) || die "unknown option: ${ARGS[0]}"
+lock prune 600
+
+mapfile -t all < <(list_recordings)
+mapfile -t finished < <(list_finished)
+
+total=0
+for f in "${all[@]}"; do total=$((total + $(stat -c %s "$f"))); done
+count=${#all[@]}
+max_bytes=$((RETENTION_MAX_GB * 1024 * 1024 * 1024))
+
+over() {
+    (( RETENTION_MAX_FILES > 0 && count > RETENTION_MAX_FILES )) ||
+    (( RETENTION_MAX_GB > 0 && total > max_bytes ))
+}
+
+deleted=0
+freed=0
+i=0
+while over && (( i < ${#finished[@]} )); do
+    f="${finished[i]}"
+    size=$(stat -c %s "$f")
+    if [[ $DRY_RUN == yes ]]; then
+        log "would delete $(basename "$f") ($(human_size "$size"))"
+    else
+        rm -f "$f" "${f%.mp3}.lrc" "${f%.mp3}.cue"
+        log "deleted $(basename "$f") ($(human_size "$size"))"
+    fi
+    total=$((total - size))
+    count=$((count - 1))
+    freed=$((freed + size))
+    deleted=$((deleted + 1))
+    i=$((i + 1))
+done
+
+if over; then log "WARNING: still over the limits, but no more finished recordings to delete"; fi
+log "$([[ $DRY_RUN == yes ]] && echo 'would keep' || echo kept) $count recordings, $(human_size "$total"); deleted $deleted, freed $(human_size "$freed")"
+if (( deleted > 0 )); then plex_refresh; fi
+exit 0

@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# One-off: rename recordings made before the cutover (by an older setup whose
+# file names were in another time zone) to NAMING_TZ names, tag them, delete
+# their .cue files, then prune.
+# shellcheck source=../lib/common.sh
+. "$(dirname "$(readlink -f "$0")")/../lib/common.sh"
+
+FROM_TZ=""
+
+usage() {
+    cat <<EOF
+Usage: radio-backfill [--station NAME] [--dry-run] --from-tz TZ
+
+Handles recordings in OUT_DIR that started before the cutover (the first
+radio-record run), e.g. ones an older cron setup made. Their names are read in
+--from-tz time (pass NAMING_TZ itself if they're already right); they're
+renamed to NAMING_TZ time and tagged. Their song names weren't logged, so they
+get basic tags only. Safe to run again: renamed files are recognised and
+skipped. Run it again once the old setup's last recording has finished.
+
+$COMMON_USAGE
+EOF
+}
+
+parse_common_args "$@"
+load_config
+set -- "${ARGS[@]+"${ARGS[@]}"}"
+while (($#)); do
+    case "$1" in
+        --from-tz) [[ $# -ge 2 ]] || die "--from-tz needs a zone"; FROM_TZ="$2"; shift ;;
+        --from-tz=*) FROM_TZ="${1#*=}" ;;
+        *) die "unknown option: $1" ;;
+    esac
+    shift
+done
+[[ -n "$FROM_TZ" ]] || die "--from-tz is required: the time zone the old file names are in"
+[[ "$FROM_TZ" =~ ^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$ && -f "/usr/share/zoneinfo/$FROM_TZ" ]] ||
+    die "--from-tz '$FROM_TZ' is not a known time zone"
+lock tag 600
+
+cutover=$(cutover_epoch || true)
+[[ -n "$cutover" ]] || die "no cutover yet: install the station's cron file and let radio-record run once first"
+
+# Old recordings: their names, read in FROM_TZ, start before the cutover.
+old=()
+while IFS= read -r f; do
+    t=$(start_epoch "$f" "$FROM_TZ") || continue
+    if (( t < cutover )); then old+=("$f"); fi
+done < <(list_finished)
+
+log "${#old[@]} recordings from before the cutover to check (names in $FROM_TZ)"
+((${#old[@]})) || exit 0
+
+mapfile -t renamed < <(python3 -I "$RADIO_LIB/tagger.py" rename --from-tz "$FROM_TZ" "${old[@]}" \
+    2> >(while IFS= read -r l; do log "$l"; done))
+if ((${#renamed[@]})); then
+    # A file that fails to tag is logged; keep going so the cue sweep and prune still run.
+    if ! python3 -I "$RADIO_LIB/tagger.py" tag "${renamed[@]}" 2>&1 | while IFS= read -r l; do log "$l"; done; then
+        log "WARNING: some recordings could not be tagged (see above); run radio-backfill again later"
+    fi
+fi
+
+dry=()
+if [[ $DRY_RUN == yes ]]; then dry=(--dry-run); fi
+# radio-tag sweeps up orphan .cue files; it can't take the tag lock we hold, so free it first.
+exec {LOCK_FD}>&-
+"$RADIO_ROOT/bin/radio-tag" "${dry[@]}" >/dev/null || true
+"$RADIO_ROOT/bin/radio-prune" "${dry[@]}"
