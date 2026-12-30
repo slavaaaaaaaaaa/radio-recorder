@@ -15,8 +15,8 @@ Handles recordings in OUT_DIR that started before the cutover (the first
 radio-record run), e.g. ones an older cron setup made. Their names are read in
 --from-tz time (pass NAMING_TZ itself if they're already right); they're
 renamed to NAMING_TZ time and tagged. Their song names weren't logged, so they
-get basic tags only. Safe to run again: renamed files are recognised and
-skipped. Run it again once the old setup's last recording has finished.
+get basic tags only. Safe to run again, also after an interrupted run: renamed
+files are recognised, not renamed twice, and tagged if they weren't yet. Run it again once the old setup's last recording has finished.
 
 $COMMON_USAGE
 EOF
@@ -39,20 +39,22 @@ done
 lock tag 600
 
 cutover=$(cutover_epoch || true)
-[[ -n "$cutover" ]] || die "no cutover yet: install the station's cron file and let radio-record run once first"
+[[ -n "$cutover" ]] || die "no cutover yet: start the station's radio-record service first"
 
-# Old recordings: their names, read in FROM_TZ, start before the cutover.
+# Old recordings: their names start before the cutover, read in FROM_TZ or, for
+# ones an interrupted run already renamed, in NAMING_TZ.
 old=()
 while IFS= read -r f; do
     t=$(start_epoch "$f" "$FROM_TZ") || continue
-    if (( t < cutover )); then old+=("$f"); fi
+    n=$(start_epoch "$f") || continue
+    if (( t < cutover || n < cutover )); then old+=("$f"); fi
 done < <(list_finished)
 
 log "${#old[@]} recordings from before the cutover to check (names in $FROM_TZ)"
 ((${#old[@]})) || exit 0
 
 mapfile -t renamed < <(python3 -I "$RADIO_LIB/tagger.py" rename --from-tz "$FROM_TZ" "${old[@]}" \
-    2> >(while IFS= read -r l; do log "$l"; done))
+    2> >(while IFS= read -r l; do log "$l" >&2; done))
 if ((${#renamed[@]})); then
     # A file that fails to tag is logged; keep going so the cue sweep and prune still run.
     if ! python3 -I "$RADIO_LIB/tagger.py" tag "${renamed[@]}" 2>&1 | while IFS= read -r l; do log "$l"; done; then

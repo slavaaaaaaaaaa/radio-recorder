@@ -1,0 +1,51 @@
+# Template: install.sh fills in the @...@ parts for each station and writes
+# ~/.config/systemd/user/radio-record-NAME.service. Edit this, not the result.
+[Unit]
+Description=Record radio station @STATION@
+StartLimitIntervalSec=0
+
+[Service]
+# radio-record exits when its slot ends; restarting it starts the next slot.
+ExecStart=/usr/bin/bash @ROOT@/bin/radio-record --station @STATION@
+Restart=always
+RestartSec=2
+TimeoutStopSec=20
+
+# The sandbox. ffmpeg parses whatever the server sends, so assume it can be
+# taken over: it may write only this station's folders, can't see your home
+# folder or other disks, and can't use Unix sockets (Docker's, D-Bus, systemd's,
+# X11's), which would let it start something outside.
+ProtectSystem=strict
+ProtectHome=tmpfs
+TemporaryFileSystem=/run /mnt /media /srv
+BindReadOnlyPaths=-/run/systemd/resolve
+BindReadOnlyPaths=@ROOT@
+BindPaths=@WRITABLE@
+ReadWritePaths=@WRITABLE@
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateUsers=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+MemoryMax=512M
+TasksMax=64
+UMask=0022
+
+[Install]
+WantedBy=default.target

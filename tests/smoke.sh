@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Smoke test: runs every script against a throwaway station and folder of fake
 # recordings. Touches nothing outside WORK_DIR (HOME is pointed there too).
-# Needs ffmpeg. Usage: tests/smoke.sh [WORK_DIR]
+# Needs ffmpeg and openssl. Usage: tests/smoke.sh [WORK_DIR]
 set -euo pipefail
 ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 W="${1:-$(mktemp -d)}"
@@ -105,7 +105,8 @@ check "2 chapters, second starts at 45 s" '[[ $(grep -c ^CHAP "$W/tags.txt") == 
 
 echo "== radio-prune (limit 4 files)"
 "$ROOT/bin/radio-prune" | sed 's/^/  /'
-check "4 recordings left, oldest gone" '[[ $(ls "$W/out"/*.mp3 | wc -l) == 4 && ! -e "$W/out/$(msk "$base").mp3" ]]'
+check "4 slots left (5 files: both halves of the drop count once), oldest gone" \
+    '[[ $(ls "$W/out"/*.mp3 | wc -l) == 5 && -e "$d1" && -e "$d2" && ! -e "$W/out/$(msk "$base").mp3" ]]'
 check "tracks.tsv kept" '[[ -s "$W/out/tracks.tsv" ]]'
 
 echo "== radio-backfill (from UTC names)"
@@ -129,6 +130,16 @@ sed -i '/^TAG_ENABLED=no$/d' "$ST"
 # Read as UTC, the Moscow name would map to base-3600: it must not have moved there.
 check "renamed exactly once" '[[ -e "$W/out/$(msk $((base - 14400))).mp3" && ! -e "$old2" && ! -e "$W/out/$(msk $((base - 3600))).mp3" ]]'
 
+echo "== radio-backfill after an interrupted run"
+"$ROOT/bin/radio-backfill" --from-tz UTC >/dev/null
+check "renamed but untagged recording gets tagged" 'has_txxx "$W/out/$(msk $((base - 14400))).mp3" radio_tagged'
+old3="$W/out/$(TZ=UTC date -d "@$((base - 1200))" +%Y_%m_%d_%H_%M_%S).mp3"
+tone "$old3" 120; touch -d "@$((base - 1080))" "$old3"
+NAMING_TZ=Europe/Moscow python3 -I "$ROOT/lib/tagger.py" rename --from-tz UTC "$old3" >/dev/null 2>&1   # ...and stop here
+new3="$W/out/$(msk $((base - 1200))).mp3"
+"$ROOT/bin/radio-backfill" --from-tz UTC >/dev/null
+check "same for one renamed just before the cutover" '[[ -e "$new3" && ! -e "$old3" ]] && has_txxx "$new3" radio_tagged'
+
 echo "== Plex refresh"
 # A fake Plex that records the token it got, and whether any process had it on its command line.
 (umask 077; echo "tok$RANDOM$RANDOM" >"$W/plex.token")
@@ -143,6 +154,62 @@ STATE_DIR=$STATE")
 RADIO_STATION="$plex" bash -c '. "$1/lib/common.sh"; load_config; plex_refresh' _ "$ROOT"
 wait
 check "token sent as a header, never on a command line" '[[ "$(<"$W/plex.seen")" == "$(<"$W/plex.token") leaked=False" ]]'
+
+cp "$W/plex.token" "$W/open.token"; chmod 644 "$W/open.token"
+refresh_log() { RADIO_STATION="$1" DRY_RUN=yes bash -c '. "$1/lib/common.sh"; load_config; plex_refresh' _ "$ROOT"; }
+plex_open=$(variant plexopen "PLEX_REFRESH=yes
+PLEX_SECTION_ID=1
+PLEX_TOKEN_FILE=$W/open.token")
+plex_http=$(variant plexhttp "PLEX_REFRESH=yes
+PLEX_SECTION_ID=1
+PLEX_URL=http://plex.example:32400
+PLEX_TOKEN_FILE=$W/plex.token")
+check "token file open to others refused" '[[ $(refresh_log "$plex_open") == *"open to other users"* ]]'
+check "plain http to a remote Plex refused" '[[ $(refresh_log "$plex_http") == *"must be https"* ]]'
+
+echo "== radio-record (12 s, from a local https station)"
+openssl req -x509 -newkey rsa:2048 -nodes -keyout "$W/key.pem" -out "$W/cert.pem" -days 2 \
+    -subj /CN=localhost -addext subjectAltName=DNS:localhost 2>/dev/null
+tone "$W/loop.mp3" 20
+rm -f "$W/stream.port" "$W/http.port"
+python3 -I "$ROOT/tests/fake_stream.py" "$W" "$W/loop.mp3" 2>/dev/null &
+stream_pid=$!
+python3 -I "$ROOT/tests/fake_stream.py" "$W" "$W/loop.mp3" http 2>/dev/null &
+http_pid=$!
+for _ in $(seq 50); do [[ -s "$W/stream.port" && -s "$W/http.port" ]] && break; sleep 0.1; done
+url="https://localhost:$(<"$W/stream.port")/live.mp3"
+mkdir -p "$W/rec_ok" "$W/rec_bad" "$W/rec_http" "$W/rec_redir"
+rec_ok=$(variant rec_ok "OUT_DIR=$W/rec_ok
+STREAM_URL=$url
+TLS_CA_FILE=$W/cert.pem")
+rec_bad=$(variant rec_bad "OUT_DIR=$W/rec_bad
+STREAM_URL=$url")
+rec_http=$(variant rec_http "OUT_DIR=$W/rec_http
+STREAM_URL=http://127.0.0.1:$(<"$W/http.port")/live.mp3")
+rec_redir=$(variant rec_redir "OUT_DIR=$W/rec_redir
+STREAM_URL=http://127.0.0.1:$(<"$W/http.port")/redirect")
+timeout 12 "$ROOT/bin/radio-record" --station "$rec_http" & r3=$!
+timeout 12 "$ROOT/bin/radio-record" --station "$rec_redir" & r4=$!
+timeout 12 "$ROOT/bin/radio-record" --station "$rec_ok" & r1=$!
+timeout 12 "$ROOT/bin/radio-record" --station "$rec_bad" & r2=$!
+wait "$r1" "$r2" "$r3" "$r4" || true
+kill "$stream_pid" "$http_pid" 2>/dev/null || true
+seconds() { python3 -I -c 'import sys; from mutagen.mp3 import MP3; print(int(sum(MP3(f).info.length for f in sys.argv[1:])))' "$@"; }
+check "trusted https stream recorded" '(( $(seconds "$W/rec_ok"/*.mp3) >= 7 ))'
+check "plain http stream recorded" '(( $(seconds "$W/rec_http"/*.mp3) >= 7 ))'
+check "redirect not followed" '[[ -z "$(ls "$W/rec_redir" | grep mp3)" ]]'
+check "untrusted certificate refused, nothing recorded" \
+    '[[ -z "$(ls "$W/rec_bad" | grep mp3)" ]] && grep -q "ffmpeg stopped with code" "$HOME/.local/state/radio-recorder/rec_bad/recorder.log"'
+
+echo "== hostile input"
+echo untouched >"$W/victim"; mkdir -p "$W/links"
+ln -s "$W/victim" "$W/links/tracks.tsv"
+check "symlinked song list refused" '[[ $(errors_for "$(variant links "OUT_DIR=$W/links")") == *"is a symlink"* && $(<"$W/victim") == untouched ]]'
+mkdir -p "$W/evil"; echo "now[\$(touch $W/evil/ran)]" >"$W/evil/cutover"
+evil=$(variant evil "STATE_DIR=$W/evil")
+"$ROOT/bin/radio-status" --station "$evil" >/dev/null 2>&1 || true
+check "code in the cutover file is not run" '[[ ! -e "$W/evil/ran" ]]'
+check "song logger: escape codes, title floods, redirects" 'python3 -I "$ROOT/tests/test_nowplaying.py"'
 
 echo "== radio-status"
 "$ROOT/bin/radio-status" | sed 's/^/  /'

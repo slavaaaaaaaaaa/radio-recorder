@@ -6,7 +6,7 @@ set -euo pipefail
 RADIO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RADIO_LIB="$RADIO_ROOT/lib"
 RADIO_SCRIPT="$(basename "$0")"
-REC_RE='^[0-9]{4}(_[0-9]{2}){5}\.mp3$'   # streamripper -a %d filenames
+REC_RE='^[0-9]{4}(_[0-9]{2}){5}\.mp3$'   # names radio-record gives recordings
 DRY_RUN="${DRY_RUN:-no}"
 STATION_ARG=""
 
@@ -74,12 +74,22 @@ load_config() {
     NAMING_TZ="${NAMING_TZ:-$(system_tz)}"
     STATE_DIR="${STATE_DIR:-$HOME/.local/state/radio-recorder/$STATION}"
     TRACKS_LOG="${TRACKS_LOG:-$OUT_DIR/tracks.tsv}"
+    if [[ -z "$TLS_CA_FILE" ]]; then
+        for f in /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/certs/ca-certificates.crt; do
+            if [[ -r "$f" ]]; then TLS_CA_FILE="$f"; break; fi
+        done
+    fi
     LOG_FILE="${LOG_FILE:-$STATE_DIR/recorder.log}"
     # Child scripts (radio-backfill runs radio-tag and radio-prune) use the same station.
     RADIO_STATION="$STATION_CONF"
     set +a
     DRY_RUN="${DRY_RUN:-no}"
     export DRY_RUN RADIO_ROOT
+    # The recorder's sandbox can write to these folders. A symlink planted there would
+    # make the scripts that run outside the sandbox write somewhere else.
+    for f in "$LOG_FILE" "$LOG_FILE.1" "$TRACKS_LOG" "$STATE_DIR"/*; do
+        if [[ -L "$f" ]]; then LOG_FILE=""; die "$f is a symlink; refusing to use it"; fi
+    done
     # Made before checking the rest, so a config error can be logged too.
     mkdir -p "$STATE_DIR" "$(dirname "$LOG_FILE")" || die "can't create $STATE_DIR"
 
@@ -103,6 +113,7 @@ load_config() {
     [[ "$NAMING_TZ" =~ ^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$ && -f "/usr/share/zoneinfo/$NAMING_TZ" ]] ||
         die "config: NAMING_TZ '$NAMING_TZ' is not a known time zone"
     [[ -d "$OUT_DIR" ]] || die "config: OUT_DIR $OUT_DIR does not exist"
+    [[ -r "$TLS_CA_FILE" ]] || die "config: TLS_CA_FILE '$TLS_CA_FILE' can't be read"
 }
 
 # Parse the options every script shares. Leftover arguments go into ARGS.
@@ -183,7 +194,7 @@ logger_active() {
 list_recordings() {
     local f
     for f in "$OUT_DIR"/*.mp3; do
-        [[ -e "$f" ]] || continue
+        [[ -f "$f" && ! -L "$f" ]] || continue
         if [[ "$(basename "$f")" =~ $REC_RE ]]; then echo "$f"; fi
     done
 }
@@ -210,8 +221,23 @@ start_epoch() {
     TZ="${2:-$NAMING_TZ}" date -d "${b:0:4}-${b:5:2}-${b:8:2} ${b:11:2}:${b:14:2}:${b:17:2}" +%s 2>/dev/null
 }
 
+# The slot a recording's name falls in, as a number. Retries after a stream drop
+# share their slot. (Reads the name as UTC: only the wall-clock time matters.)
+slot_of() {
+    local t; t=$(start_epoch "$1" UTC) || return 1
+    echo $(( (t + 60) / CHUNK_SECONDS ))
+}
+
+# Checked to be a plain number: callers use it in (( )), which would run code in it.
 cutover_epoch() {
-    [[ -f "$STATE_DIR/cutover" ]] && cat "$STATE_DIR/cutover"
+    local c
+    [[ -f "$STATE_DIR/cutover" ]] || return 1
+    c=$(<"$STATE_DIR/cutover")
+    if [[ ! "$c" =~ ^[1-9][0-9]{0,11}$ ]]; then
+        log "WARNING: $STATE_DIR/cutover doesn't hold a Unix time; ignoring it" >&2
+        return 1
+    fi
+    echo "$c"
 }
 
 plex_refresh() {
@@ -221,7 +247,13 @@ plex_refresh() {
         return 0
     fi
     if (( (8#$(stat -L -c %a "$PLEX_TOKEN_FILE") & 8#077) != 0 )); then
-        log "WARNING: $PLEX_TOKEN_FILE can be read by other users; run: chmod 600 $PLEX_TOKEN_FILE"
+        log "WARNING: plex refresh skipped: $PLEX_TOKEN_FILE is open to other users; run: chmod 600 $PLEX_TOKEN_FILE"
+        return 0
+    fi
+    # Plain http would show the token to the network, so only allow it on this machine.
+    if [[ ! "$PLEX_URL" =~ ^(https://|http://(localhost|127\.[0-9.]+|\[::1\])(:[0-9]+)?(/|$)) ]]; then
+        log "WARNING: plex refresh skipped: PLEX_URL must be https:// unless it's on localhost"
+        return 0
     fi
     local token; token=$(<"$PLEX_TOKEN_FILE")
     token="${token//[[:space:]]/}"

@@ -3,16 +3,16 @@
 Records an internet radio stream (Icecast/Shoutcast, any `http(s)://` URL) in
 fixed slots, 2 hours by default. It logs every song that plays, tags the
 recordings for Plex, and keeps the folder under a size and file-count limit.
-Everything runs from cron. Each station is one small config file, and several
+A sandboxed systemd service records; cron does the rest. Each station is one small config file, and several
 stations can run side by side.
 
 Ours is NASHE Radio: `stations/nashe.conf`, `cron/nashe.cron`.
 
 ## How it works
 
-| Cron (station's time zone) | Script | What it does |
+| When (station's time zone) | Script | What it does |
 |---|---|---|
-| start of every slot | `bin/radio-record` | streamripper records `STREAM_URL` until the slot ends; `lib/nowplaying.py` logs each song change to `tracks.tsv`. If the stream drops, it retries (and tries `FALLBACK_URLS`) until the slot ends. |
+| all the time, slot after slot (systemd) | `bin/radio-record` | ffmpeg records `STREAM_URL` until the slot ends; `lib/nowplaying.py` logs each song change to `tracks.tsv`. If the stream drops, it retries (and tries `FALLBACK_URLS`) until the slot ends. |
 | :20 every 2 h | `bin/radio-tag` | For each finished recording: deletes partial ones, writes ID3 tags (artist, monthly album, title), the song list as the comment, one chapter per song, and a timed `.lrc` lyrics file. Deletes `.cue` files. |
 | 04:40 daily | `bin/radio-prune` | Deletes the oldest recordings until under `RETENTION_MAX_FILES` and `RETENTION_MAX_GB`. |
 | :50 hourly | `bin/radio-status --check` | Logs problems: no new recording, logger not running, no songs logged, disk full, untagged files, missing slots. |
@@ -61,34 +61,48 @@ Settings you're most likely to change:
 
 | Setting | Default | |
 |---|---|---|
-| `STREAM_URL` | none, required | The stream. `FALLBACK_URLS` = space-separated mirrors. |
+| `STREAM_URL` | none, required | The stream's final URL; the recorder doesn't follow redirects. `FALLBACK_URLS` = space-separated mirrors. |
 | `OUT_DIR` | none, required | The station's recordings folder. |
 | `NAMING_TZ` | the system's zone | File names, slots and tags. **Must equal `CRON_TZ` in the station's cron file.** |
 | `STATION_NAME` | file name | Artist tag and album name (`TAG_ARTIST`, `TAG_ALBUM` override them). |
 | `RETENTION_MAX_GB` | `30` | Size limit for the recordings. `0` = off. |
-| `RETENTION_MAX_FILES` | `260` | Count limit; 260 × 2 h ≈ 30 GB ≈ 21–22 days at 128 kbps. `0` = off. The stricter limit wins. |
-| `CHUNK_SECONDS` | `7200` | Slot length. **Also change the `radio-record` line in the station's cron file.** |
+| `RETENTION_MAX_FILES` | `260` | Count limit, in slots (retries after a drop count once); 260 × 2 h ≈ 30 GB ≈ 21–22 days at 128 kbps. `0` = off. The stricter limit wins. |
+| `CHUNK_SECONDS` | `7200` | Slot length. |
 | `TRACKS_OFFSET_SECONDS` | `0` | Shift song times if chapters/lyrics are consistently early or late. Then `bin/radio-tag --force`. |
 | `TRACKS_SKIP_REGEX` | none | Left out of chapters and lyrics (still in the comment and `tracks.tsv`); NASHE uses `JINGLE`. |
 | `LYRICS_MODE` | `lrc` | `lrc` sidecar file, `embedded` (inside the MP3), or `none`. |
-| `PLEX_REFRESH` | `no` | Ask Plex to rescan the folder after changes; needs `PLEX_SECTION_ID` and `PLEX_TOKEN_FILE`. |
+| `PLEX_REFRESH` | `no` | Ask Plex to rescan the folder after changes; needs `PLEX_SECTION_ID` and `PLEX_TOKEN_FILE` (mode 600). `PLEX_URL` must be `https://` unless it's localhost. |
+| `STREAM_KBPS` | `128` | The stream's bitrate. A slot stops recording at 4× the size this implies, so set it for high-bitrate streams. |
 
 ## Install
 
 ```bash
-./install.sh [STATION...]   # checks dependencies, each station's config and cron file; prints the sudo step
+./install.sh [STATION...]   # checks dependencies, each station's config and cron file; writes its service; prints the remaining steps
 tests/smoke.sh              # optional: runs everything against a throwaway station (needs ffmpeg)
 ```
 
-Then install each station's cron file:
+Then run the steps it prints. For NASHE:
 
 ```bash
+loginctl enable-linger   # keep recording while you're logged out
 sudo install -m 644 -o root -g root cron/nashe.cron /etc/cron.d/radio-nashe
+systemctl --user daemon-reload && systemctl --user enable radio-record-nashe && systemctl --user restart radio-record-nashe
 ```
 
-Recording starts at the next slot. `/etc/cron.d/radio-NAME` is a copy: after
+Recording starts right away. `/etc/cron.d/radio-NAME` is a copy: after
 editing the cron file, run the `sudo install` line again. Script and config
 changes need nothing.
+
+### The sandbox
+
+`systemd/radio-record.service.in` is the service's template. The recorder can
+write only to the station's `OUT_DIR` and state folders, and can't see the rest
+of your home folder, other disks, or the Docker and systemd sockets. After
+changing a station's folders or the template, run `install.sh` and its
+`systemctl` line again. The sandbox doesn't limit which network addresses the
+recorder can reach. `https://` streams must have a valid certificate
+(`TLS_CA_FILE` changes which ones are trusted); a bad one is logged and not
+recorded.
 
 ## Plex
 
@@ -123,8 +137,9 @@ Every script takes `--station`, `--dry-run` and `--help`.
 ```
 recorder.conf   defaults for every station
 stations/       one NAME.conf per station (nashe.conf = NASHE Radio)
-bin/            the scripts cron and you run
+bin/            the scripts systemd, cron and you run
 lib/            common.sh (config, logging, locks), nowplaying.py (song logger), tagger.py (tags, chapters, lyrics)
+systemd/        template of the recorder's service
 cron/           NAME.cron per station → /etc/cron.d/radio-NAME
 tests/          smoke.sh, fake_plex.py
 ```
@@ -138,4 +153,3 @@ and `radio-backfill --from-tz TZ` renames and tags the ones from before).
 
 - Email alerts from `radio-status --check` (needs msmtp and an SMTP account).
 - Splitting recordings into per-song files from `tracks.tsv`.
-- A systemd service instead of cron for the recorder.

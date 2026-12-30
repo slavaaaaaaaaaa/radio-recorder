@@ -95,6 +95,7 @@ def songs_from_cue(cue):
             text = line.decode("utf-8")
         except UnicodeDecodeError:
             return []  # the broken UTF-16 names streamripper writes without a UTF-8 locale
+        text = "".join(c for c in text if c.isprintable())  # no terminal escape codes
         if text.startswith("TRACK"):
             cur = {}
         elif m := re.match(r'(TITLE|PERFORMER) "(.*)"', text):
@@ -132,6 +133,14 @@ def covered_span(start, chunk, starts):
     end = slot_end_of(start, chunk)
     nxt = next((t for t in starts if t > t0), end)
     return min(nxt, end) - t0
+
+
+def write_new(path, text):
+    """Replace path with a new file. Never writes through a symlink."""
+    path.unlink(missing_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    with open(fd, "w", encoding="utf-8") as f:
+        f.write(text)
 
 
 def remove(path):
@@ -263,7 +272,7 @@ def tag_file(path, rows, starts, force=False):
         tags.save(path, v2_version=4)
         os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))  # mtime = when recording ended
         if lrc_text:
-            lrc.write_text(lrc_text, encoding="utf-8")
+            write_new(lrc, lrc_text)
         elif lrc.exists():
             lrc.unlink()
         log(f"tagged {summary}")
@@ -323,7 +332,10 @@ def cmd_rename(a):
         # radio_tz means the name is already in NAMING_TZ. It's written before the
         # rename, so a file is never renamed twice, whatever happens to tagging.
         try:
-            if ID3(f).getall(f"TXXX:{NAMED_TZ}"):
+            tags = ID3(f)
+            if tags.getall(f"TXXX:{NAMED_TZ}"):
+                if not tags.getall(f"TXXX:{TAGGED}"):
+                    print(f)  # an earlier run stopped before tagging it
                 continue
         except ID3NoHeaderError:
             pass

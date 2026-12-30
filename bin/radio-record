@@ -9,7 +9,8 @@ Usage: radio-record [--station NAME] [--dry-run]
 
 Records the station's STREAM_URL from now until the end of the current
 CHUNK_SECONDS slot (slots are aligned to midnight in NAMING_TZ), trying
-FALLBACK_URLS if it drops. Run from cron at the start of each slot.
+FALLBACK_URLS if it drops. The systemd service that install.sh writes runs it
+slot after slot, in a sandbox.
 
 $COMMON_USAGE
 EOF
@@ -40,7 +41,7 @@ for u in "${urls[@]}"; do np_args+=(--url "$u"); done
 
 if [[ $DRY_RUN == yes ]]; then
     log "would start song logger: nowplaying.py ${np_args[*]}"
-    log "would run: streamripper ${urls[0]} -a %d -A -l $((slot_end - now - 2)) -d $OUT_DIR"
+    log "would record ${urls[0]} with ffmpeg for $((slot_end - now - 2))s into $OUT_DIR"
     exit 0
 fi
 
@@ -49,17 +50,50 @@ np_pid=$!
 echo "$np_pid" >"$STATE_DIR/nowplaying.pid"
 trap 'kill "$np_pid" 2>/dev/null || true; rm -f "$STATE_DIR/nowplaying.pid"' EXIT
 
+# Most this slot may write: 4 times what STREAM_KBPS adds up to. Only a broken or
+# hostile server sends that much; without a cap it could fill the disk.
+max_mb=$((STREAM_KBPS * CHUNK_SECONDS * 4 / 8000 + 1))
+this_slot=$(slot_of "$(TZ="$NAMING_TZ" date +%Y_%m_%d_%H_%M_%S).mp3")
+slot_mb() {
+    local f sum=0
+    while IFS= read -r f; do
+        if [[ "$(slot_of "$f")" == "$this_slot" ]]; then sum=$((sum + $(stat -c %s "$f"))); fi
+    done < <(list_recordings | tail -n 300)
+    echo $((sum / 1000000))
+}
+
+# record_url URL SECONDS MAX_MB: copy the stream's audio, unchanged, into a new file
+# named after the current time. ffmpeg only checks certificates when told to.
+# Redirects are off because it would follow one from https to plain http.
+record_url() {
+    local url="$1" out err rc=0 opts=(-protocol_whitelist "http,tcp")
+    if [[ "$url" == https://* ]]; then
+        opts=(-protocol_whitelist "https,tls,tcp" -tls_verify 1 -ca_file "$TLS_CA_FILE")
+    fi
+    out="$OUT_DIR/$(TZ="$NAMING_TZ" date +%Y_%m_%d_%H_%M_%S).mp3"
+    err=$(timeout --foreground -k 10 -s INT "$2" \
+        ffmpeg -nostdin -hide_banner -loglevel error -n \
+        "${opts[@]}" -max_redirects 0 \
+        -rw_timeout 20000000 -icy 0 -user_agent "$USER_AGENT" -f mp3 -i "$url" \
+        -map 0:a:0 -c copy -map_metadata -1 -id3v2_version 0 -write_xing 0 -flush_packets 1 \
+        -fs "$(($3 * 1000000))" -f mp3 "file:$out" 2>&1 >/dev/null |
+        tail -n 3 | cut -c1-300 | LC_ALL=C tr -d '\000-\010\013-\037\177' | tr '\n' ' ') || rc=$?
+    if (( rc == 124 )); then log "recorded until the end of the slot"; return 0; fi
+    log "ffmpeg stopped with code $rc${err:+: $err}"
+}
+
 i=0
 tries=0
 while (( $(date +%s) < slot_end - 30 )); do
     remaining=$((slot_end - $(date +%s) - 2))
+    left_mb=$((max_mb - $(slot_mb)))
+    if (( left_mb <= 0 )); then
+        log "WARNING: this slot reached its ${max_mb} MB cap; not recording any more of it (is STREAM_KBPS right?)"
+        break
+    fi
     url="${urls[i % ${#urls[@]}]}"
     log "recording $url for ${remaining}s"
-    rc=0
-    LANG=C.UTF-8 TZ="$NAMING_TZ" streamripper "$url" -a %d -A -l "$remaining" \
-        -d "$OUT_DIR" -u "$USER_AGENT" \
-        --codeset-metadata=UTF-8 --codeset-id3=UTF-8 >/dev/null 2>&1 || rc=$?
-    log "streamripper exited with code $rc"
+    record_url "$url" "$remaining" "$left_mb"
     [[ $RETRY_UNTIL_CHUNK_END == yes ]] || break
     if (( $(date +%s) < slot_end - 30 )); then
         tries=$((tries + 1))

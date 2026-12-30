@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Checks dependencies and each station's config and cron file, creates folders,
-# and prints the step that needs sudo. It changes nothing outside your home folder.
+# writes each station's systemd user service (without starting it), and prints the
+# remaining steps. It changes nothing outside your home folder.
 # Usage: ./install.sh [STATION...]   (default: every file in stations/)
 set -euo pipefail
 ROOT="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
@@ -15,7 +16,8 @@ need() {
 }
 
 echo "Dependencies:"
-need streamripper "sudo dnf install streamripper"
+need ffmpeg       "sudo dnf install ffmpeg"
+need systemctl    "systemd"
 need python3      "sudo dnf install python3"
 need flock        "util-linux"
 need curl         "sudo dnf install curl"
@@ -53,6 +55,27 @@ setting() {
     RADIO_STATION="$1" bash -c '. "$1/lib/common.sh"; load_config; echo "${!2}"' _ "$ROOT" "$2"
 }
 
+# Write the station's service from the template: only its own folders are writable.
+write_unit() {
+    local s="$1" unit="$UNIT_DIR/radio-record-$1.service" text writable p
+    writable=$(for p in "$(setting "$s" OUT_DIR)" "$(setting "$s" STATE_DIR)" \
+        "$(dirname "$(setting "$s" LOG_FILE)")" "$(dirname "$(setting "$s" TRACKS_LOG)")"; do
+        realpath "$p"; done | sort -u)
+    while IFS= read -r p; do
+        if [[ ! "$p" =~ ^/[A-Za-z0-9_./+-]+$ || "$p" == "$HOME" ]]; then
+            echo "  ERROR    can't make a sandbox for folder '$p' (odd characters, or your whole home folder)"; return 1
+        fi
+    done <<<"$ROOT"$'\n'"$writable"
+    text=$(<"$ROOT/systemd/radio-record.service.in")
+    text="${text//@STATION@/"$s"}"
+    text="${text//@ROOT@/"$ROOT"}"
+    text="${text//@WRITABLE@/"${writable//$'\n'/ }"}"
+    mkdir -p "$UNIT_DIR"
+    printf '%s\n' "$text" >"$unit"
+    echo "  ok       wrote $unit"
+}
+
+UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 steps=()
 for s in "${stations[@]}"; do
     echo
@@ -79,13 +102,16 @@ for s in "${stations[@]}"; do
     else
         echo "  ERROR    cron/$s.cron's RADIO_BIN= line doesn't point at $ROOT/bin"; ok=no
     fi
+    write_unit "$s" || { ok=no; continue; }
     steps+=("sudo install -m 644 -o root -g root $cron /etc/cron.d/radio-$s")
+    steps+=("systemctl --user daemon-reload && systemctl --user enable radio-record-$s && systemctl --user restart radio-record-$s")
 done
 
 echo
 [[ $ok == yes ]] || { echo "Fix the items above, then run this again."; exit 1; }
-echo "All good. Install the cron file(s) (needs sudo); recording starts at the next slot:"
+echo "All good. Run these; recording starts right away (the first line keeps it running while you're logged out):"
 echo
+echo "  loginctl enable-linger"
 for st in "${steps[@]}"; do echo "  $st"; done
 echo
 echo "Then check with: $ROOT/bin/radio-status --station NAME"

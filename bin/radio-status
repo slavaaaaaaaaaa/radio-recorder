@@ -112,7 +112,7 @@ if [[ $check == yes ]]; then
 fi
 
 limit_gb="off"; (( RETENTION_MAX_GB > 0 )) && limit_gb="${RETENTION_MAX_GB} GB"
-limit_n="off"; (( RETENTION_MAX_FILES > 0 )) && limit_n="$RETENTION_MAX_FILES"
+limit_n="off"; (( RETENTION_MAX_FILES > 0 )) && limit_n="$RETENTION_MAX_FILES slots"
 cat <<EOF
 $STATION_NAME recorder status ($(TZ="$NAMING_TZ" date '+%F %T %Z'))
 
@@ -132,4 +132,4 @@ EOF
 for p in "${problems[@]}"; do echo "  - $p"; done
 echo
 echo "Last log lines ($LOG_FILE):"
-tail -n 10 "$LOG_FILE" 2>/dev/null | sed 's/^/  /' || echo "  (no log yet)"
+tail -n 10 "$LOG_FILE" 2>/dev/null | LC_ALL=C tr -d '\000-\010\013-\037\177' | sed 's/^/  /' || echo "  (no log yet)"
