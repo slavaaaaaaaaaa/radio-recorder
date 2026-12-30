@@ -153,3 +153,7 @@ and `radio-backfill --from-tz TZ` renames and tags the ones from before).
 
 - Email alerts from `radio-status --check` (needs msmtp and an SMTP account).
 - Splitting recordings into per-song files from `tracks.tsv`.
+
+## License
+
+MIT, see [LICENSE](LICENSE). It covers this code, not the recordings you make with it.
